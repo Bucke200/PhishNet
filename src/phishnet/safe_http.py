@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import queue
 import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
@@ -86,16 +88,59 @@ def resolve_public(target: Target) -> str:
     return addresses[0]
 
 
+# getaddrinfo has no portable timeout. At most four daemon lookups can
+# outlive a request; when all are busy, fail fast rather than queue more.
+_DNS_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _resolve_before_deadline(target: Target, deadline: float) -> str:
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise TimeoutError("DNS capacity exhausted")
+    result: queue.Queue[str | BaseException] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            result.put(resolve_public(target))
+        except BaseException as exc:
+            result.put(exc)
+        finally:
+            _DNS_SLOTS.release()
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    try:
+        value = result.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty as exc:
+        raise TimeoutError("DNS deadline exceeded") from exc
+    if isinstance(value, BaseException):
+        raise value
+    return value
+
+
+def _interrupt(sock: socket.socket) -> None:
+    # A wall-clock deadline must also interrupt buffered header/chunk reads,
+    # which can otherwise continue indefinitely if each read gets one byte.
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 class PinnedResponse:
     def __init__(
         self,
         response: http.client.HTTPResponse,
         connection: http.client.HTTPConnection,
         sock: socket.socket | None = None,
+        timer: threading.Timer | None = None,
     ) -> None:
         self._response = response
         self._connection = connection
         self._sock = sock
+        self._timer = timer
         self.status_code = response.status
         self.headers = {key.lower(): value for key, value in response.getheaders()}
 
@@ -119,6 +164,8 @@ class PinnedResponse:
             # read1 returns after a single underlying read, so slow responses
             # cannot bypass the total body deadline through repeated chunks.
             chunk = self._response.read1(min(16384, limit + 1 - len(data)))
+            if time.monotonic() >= deadline:
+                raise TimeoutError("fetch deadline exceeded")
             if not chunk:
                 return bytes(data)
             data.extend(chunk)
@@ -126,6 +173,8 @@ class PinnedResponse:
                 raise BodyLimit("response too large")
 
     def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
         self._response.close()
         self._connection.close()
         if self._sock is not None:
@@ -138,12 +187,13 @@ def get(
     """One vetted GET; no redirect, body read, or trust in ambient proxy settings."""
     deadline = time.monotonic() + timeout
     target = parse_target(url)
-    address = resolve_public(target)
+    address = _resolve_before_deadline(target, deadline)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("DNS deadline exceeded")
     conn = http.client.HTTPConnection(target.host, target.port, timeout=remaining)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    timer: threading.Timer | None = None
     try:
         sock.settimeout(remaining)
         sock.connect((address, target.port))
@@ -160,6 +210,9 @@ def get(
             raise TimeoutError("connection deadline exceeded")
         sock.settimeout(remaining)
         conn.sock = sock
+        timer = threading.Timer(remaining, _interrupt, args=(sock,))
+        timer.daemon = True
+        timer.start()
         # Never let HTTPConnection reconnect to the original hostname.
         conn.auto_open = 0
         conn.request(
@@ -173,8 +226,16 @@ def get(
                 "Connection": "close",
             },
         )
-        return PinnedResponse(conn.getresponse(), conn, sock)
-    except BaseException:
+        response = conn.getresponse()
+        if time.monotonic() >= deadline:
+            response.close()
+            raise TimeoutError("header deadline exceeded")
+        return PinnedResponse(response, conn, sock, timer)
+    except BaseException as exc:
+        if timer is not None:
+            timer.cancel()
         sock.close()
         conn.close()
+        if isinstance(exc, Exception) and time.monotonic() >= deadline:
+            raise TimeoutError("fetch deadline exceeded") from exc
         raise

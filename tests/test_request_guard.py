@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from phishnet.serving.app import _log_decision, create_app
-from phishnet.serving.request_guard import MAX_BODY_BYTES, RequestGuard
+from phishnet.serving.request_guard import MAX_BODY_BYTES, RateBudget, RequestGuard
 from phishnet.serving.shortener import Resolution
 
 
@@ -120,3 +120,42 @@ def test_decision_logs_exclude_host_and_raw_match(
     assert "host" not in record
     assert "trigger_match" not in record
     assert "private.example" not in caplog.text
+
+
+def test_rate_budget_refills_and_bounds_burst() -> None:
+    now = [0.0]
+    rate = RateBudget(60, 2, lambda: now[0])
+    assert [rate.admit() for _ in range(3)] == [0, 0, 1]
+    now[0] = 0.5
+    assert rate.admit() == 1
+    now[0] = 1
+    assert rate.admit() == 0
+    now[0] = 100
+    assert [rate.admit() for _ in range(3)] == [0, 0, 1]
+
+
+def test_rate_shared_across_api_paths_and_released_on_rejection() -> None:
+    app = create_app(
+        servable=StubTier1(),  # type: ignore[arg-type]
+        resolver=lambda url: Resolution(url, 0, ""),
+    )
+    now = [0.0]
+    guard = RequestGuard(
+        app,
+        origins=[],
+        origin_regex=None,
+        per_minute=60,
+        burst=1,
+        clock=lambda: now[0],
+    )
+    with TestClient(guard) as client:
+        payload = {"url": "https://example.com/"}
+        response = client.post("/predict", json=payload)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        response = client.post("/explain", json=payload)
+        assert response.status_code == 429
+        assert response.headers["Retry-After"] == "1"
+        assert response.headers["Cache-Control"] == "no-store"
+        now[0] = 1
+        assert client.post("/predict", json=payload).status_code == 200
