@@ -9,10 +9,11 @@
 
 **Built by Srinjay Panja**
 
-Live in production: every browsed URL gets a verdict in single-digit
-milliseconds (Tier-1 p50 0.45 ms in-process, ~7 ms over HTTP), suspicious
-pages get a full headless-browser render plus an LLM judgment, and the whole
-thing runs at $0/month on Cloud Run's free tier. Load the unpacked
+Live in production: Tier-1 historically scored URLs in single-digit
+milliseconds (p50 0.45 ms in-process, ~7 ms over HTTP). Suspicious
+in-band pages may receive bounded static HTML inspection plus an LLM
+judgment. Public traffic and hosted LLM usage can incur costs; production
+uses scale-to-zero operation with a global Tier-2 quota. Load the unpacked
 `extension/` in Chrome, point it at the live backend above — no local setup.
 
 ## What this is
@@ -30,8 +31,9 @@ SHA256-pinned in `src/phishnet/model_manifest.json`).
 
 Serving is a two-stage cascade: Tier 1 scores every URL string; rows in the
 band (`0.6493 ≤ score < 0.9269`) go to Tier 2 (a hardened LLM page judgment
-plus a frozen injection detector), and any Tier-2 failure **alerts** (fail
-closed).
+plus a frozen injection detector), subject to the shared quota. Production
+uses the mechanism-aware failure policy; operational quota denials return
+**can't assess**, never a safety verdict.
 
 ### Results at a glance (fixed thresholds, never swept)
 
@@ -61,9 +63,8 @@ https://phishnet-serving-mz5maa3blq-uc.a.run.app
 
 Load the extension (`chrome://extensions` → Developer mode → **Load
 unpacked** → `extension/`), open its Options page, paste the URL above as
-the Backend Base URL, and **Save & Test Connection**. Cloud Run free tier,
-live Tier 2 with the `mechanism` failure policy (verified end-to-end:
-Tier-1 bit-equal, Tier-2 LLM verdicts).
+the Backend Base URL, and **Save & Test Connection**. The production backend uses capped Tier 2 with the `mechanism` failure
+policy; the existing browser extension works without reinstallation.
 
 **Or install from Microsoft Edge Add-ons (same extension, no manual load):**
 
@@ -97,8 +98,7 @@ cp backend/.env.example .env     # put GROQ_API_KEY in .env
 docker compose up --build
 ```
 
-Out-of-band rows never call Tier 2, so ordinary browsing costs nothing beyond
-the local score. `PHISHNET_TIER2_MODE=live` is fail-loud: if the key or
+Out-of-band rows never call Tier 2; they still use the hosted Tier-1 service. `PHISHNET_TIER2_MODE=live` is fail-loud: if the key or
 fetcher URL is missing, the container refuses to start rather than silently
 serving "can't assess" for every in-band URL.
 
@@ -108,8 +108,8 @@ serving "can't assess" for every in-band URL.
     explanations.
 *   Two-stage cascade: a calibrated lexical champion, then an LLM page judgment
     with a frozen injection detector for in-band rows only.
-*   Fail-closed Tier-2: a schema/refusal/timeout/unfetchable outcome alerts
-    rather than silently retaining a score.
+*   Mechanism-aware Tier-2 failure handling: failures may alert or return
+    `can't assess`; quota denials never imply safety.
 *   Shortener resolution: follows redirects and scores the final URL;
     unresolved → "can't assess", never a verdict score.
 *   Reproducible: SHA256-pinned weights, frozen thresholds, sealed run stores,
@@ -134,7 +134,7 @@ serving "can't assess" for every in-band URL.
 |---|---|
 | FastAPI + Uvicorn | `GET /health`, `POST /predict`, `POST /explain` |
 | Pydantic v2 | Request/response validation (and URL normalization) |
-| Docker / Docker Compose | Slim Tier-1 image + a **separate Playwright fetcher image**, so latency is not measured beside a browser |
+| Docker / Docker Compose | Slim Tier-1 image + a **separate non-root static HTML fetcher image** |
 | LightGBM native SHAP | Per-feature contributions in the `/explain` response |
 
 **LLM layer (Tier 2, in-band rows only)**
@@ -142,7 +142,7 @@ serving "can't assess" for every in-band URL.
 | Tool | Role |
 |---|---|
 | Groq API — `openai/gpt-oss-120b` | Strict JSON-schema page judgment (`temperature 0`, `seed 0`, `reasoning_effort low`) |
-| Playwright (Chromium) | Renders the page in the fetcher image (`backend/fetcher/Dockerfile`) |
+| Bounded HTTP(S) fetch | Static public IPv4 HTML only, DNS-pinned connections, verified TLS, validated redirects and no script execution |
 | BeautifulSoup 4 | HTML → frozen canonical extract (title, visible text, form fields, link hosts) |
 
 **Data pipeline**
@@ -185,8 +185,8 @@ extension ──POST /predict──► phishnet.serving (FastAPI)
                 < 0.6493    in band     ≥ 0.9269
                   allow        │          alert
                                ▼
-                         Tier 2 (LLM + detector, fail closed)
-                         sealed (offline) │ live (Playwright + Groq)
+                         Tier 2 (LLM + detector, capped in production)
+                         sealed (offline) │ capped (static HTML + Groq)
 ```
 
 Full diagram with latency/cost annotations: `docs/architecture.md`.
@@ -249,7 +249,7 @@ PhishNet/
 ├── .github/workflows/          # ci, repro, eval, collect, phase4-forward
 ├── backend/
 │   ├── Dockerfile              # Tier-1 serving image (uv-based; build from repo root)
-│   └── fetcher/                # Separate Playwright fetcher image (live Tier 2)
+│   └── fetcher/                # Separate static HTML fetcher image (live Tier 2)
 ├── extension/                  # Manifest V3 browser extension
 ├── ml_training/                # Training, ablation, and calibration scripts
 ├── docs/                       # preregistrations (phases 3-7), model card, audits, runbooks
@@ -257,7 +257,7 @@ PhishNet/
 ├── src/phishnet/               # Canonical packaged app
 │   ├── features/extraction.py  # Canonical feature extractor
 │   ├── serving/                # Tier-1 fast path, cascade, shortener, app
-│   ├── fetcher/                # Playwright fetcher service (live Tier 2)
+│   ├── fetcher/                # Static HTML fetcher service (live Tier 2)
 │   ├── llm/                    # Prompts + response schemas (p4-v1/p5-h1/p6-v1) + Groq client
 │   ├── snapshot/               # Fetch/extract/join, eval-mode Tier-1 reference
 │   ├── enrichment/             # RDAP age + point-in-time join (CT dropped)
@@ -283,12 +283,13 @@ PhishNet/
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PHISHNET_TIER2_MODE` | `sealed` | Tier-2 provider: `sealed` (offline replay), `live` (fetch + Groq), `disabled` |
+| `PHISHNET_TIER2_MODE` | `sealed` | Tier-2 provider: `sealed` (offline replay), `live` (local fetch + Groq), `capped` (production), `disabled` |
 | `PHISHNET_TIER2_FLOOR` | `0.6493` | Score at/above which Tier 2 runs (testing knob; registered value is `lower_edge`) |
 | `PHISHNET_TIER2_FAILURE_POLICY` | `closed` | Disposition for an unfetchable in-band page: `closed` (any failure alerts), `graded` (alert only if Tier-1 ≥ `PHISHNET_TIER2_FAILURE_FLOOR`), `mechanism` (dispose by failure type — `http_403`/`blocked` alert across the band; `dns`/`refused`/`tls` ≥ 0.70; `origin_timeout` ≥ 0.80; `http_404`/internal RPC → `can't assess`) |
 | `PHISHNET_TIER2_FAILURE_FLOOR` | unset | Only used when `PHISHNET_TIER2_FAILURE_POLICY=graded` |
-| `PHISHNET_FETCHER_URL` | — | Fetcher endpoint for live mode (e.g. `http://fetcher:8100/fetch`) |
-| `GROQ_API_KEY` | — | Required by live mode; also read from `.env` |
+| `PHISHNET_FETCHER_URL` | - | Local fetcher endpoint or authenticated Cloud Run `/fetch` endpoint for capped production |
+| `PHISHNET_TIER2_QUOTA_BUCKET` | - | Private Cloud Storage bucket holding shared rolling 200-attempt quota; required for capped mode |
+| `GROQ_API_KEY` | — | Required by live and capped modes; also read from `.env` |
 | `PHISHNET_EXTENSION_ID` | pinned ID | CORS allowlist for the browser extension |
 | `PHISHNET_ML_ASSETS_DIR` | packaged `urlset_ml_assets/` | Where the verified model artifacts live (`/app/models` in the image) |
 | `PHISHNET_THRESHOLDS_FILE` | `reports/phase4.json` | Threshold source, verified at startup |
@@ -318,40 +319,54 @@ Against production, replace `localhost:8000` with
 
 `/predict` returns `disposition` (`alert` / `allow` / `can't assess`), `score`
 (the verdict score, `null` when unresolved), `tier1_score`, `in_band`,
-`reason`, `tier2_mode` (`sealed` / `live` / `disabled`), `tier2` (the judgment
+`reason`, `tier2_mode` (`sealed` / `live` / `capped` / `disabled`), `tier2` (the judgment
 or failure), and the `model_hash` / `thresholds_source` provenance. `/explain`
 returns top-k native tree-SHAP `{feature, contribution}` plus the `bias` term,
 from the model that scored. `/health` reports the pinned hashes, thresholds,
-and Tier-2 mode.
+Tier-2 mode and daily quota.
 
 ## Production
 
-Live on **Google Cloud Run** (free tier, `$0.00/mo` at <1% of quota for
-~9k URLs/mo) as two scale-to-zero services — full plan in
-`docs/deployment-plan.md`:
+Live on **Google Cloud Run** as two scale-to-zero services. The service is
+publicly available, but Cloud Run and Groq usage are not guaranteed to be free.
 
-| Service | Image | Size | Concurrency | Role |
-|---|---|---|---|---|
-| `phishnet-serving` | `backend/Dockerfile` | 512 MiB / 1 vCPU | 80 | Tier-1 LightGBM fast path + cascade |
-| `phishnet-fetcher` | `backend/fetcher/Dockerfile` | 1.5 GiB / 1 vCPU | 10 | Tier-2 Playwright Chromium sandbox |
+| Service | Image | Role |
+|---|---|---|
+| `phishnet-serving` | `backend/Dockerfile` | Public Tier-1 fast path + capped cascade |
+| `phishnet-fetcher` | `backend/fetcher/Dockerfile` | IAM-protected, non-root static HTML inspection |
 
-*   **Model baking:** row-(a) weights are downloaded and SHA256-verified in a
-    `RUN` build step into `/app/models`, so containers boot with zero network
-    I/O — cold starts stay <800 ms and `Tier1Servable` only re-verifies hashes
-    in-memory (<2 ms).
-*   **Browser tuning:** Chromium launches with memory-constrained flags
-    (`--no-sandbox --disable-dev-shm-usage --disable-gpu --no-zygote
-    --single-process`, single source of truth `CHROMIUM_ARGS` in
-    `src/phishnet/fetcher/app.py`), ~350–500 MB RSS per worker.
-*   **Budgets:** origin fetch 8 s, provider→fetcher RPC 25 s; Groq spend guard
-    (`src/phishnet/llm/budget.py`) fails closed, and an unwritable ledger
-    maps to a `Tier2Outcome("failure", ...)` instead of a 500.
-*   **Secrets:** `GROQ_API_KEY` lives in Secret Manager (`groq-api-key`),
-    mounted via `--set-secrets` — never in the image or the repo.
-*   **Deploy:** `PROJECT_ID=… REGION=… GROQ_API_KEY=gsk_… ./deploy/deploy_cloudrun.sh`
-    (idempotent: registry → build/push → secret → fetcher → serving), then
-    `SERVING_URL=… ./deploy/smoke.sh` checks `/health`, `/predict`, `/explain`.
-    Declarative fallbacks in `deploy/cloudrun/*.yaml`.
+### Security and operational fixes (December 2026)
+
+* **Authentication:** the fetcher previously allowed unauthenticated callers.
+  Cloud Run now enforces invocation IAM and the serving service supplies a
+  service-identity token. The serving identity is the only explicit fetcher
+  invoker; the fetcher uses its own service account with no project-wide roles.
+* **Outbound request isolation:** only public IPv4 HTTP(S) destinations on
+  standard ports are permitted. DNS answers are vetted and connections pinned
+  to validated addresses; redirects are checked individually. TLS hostname
+  verification is retained. The shortener resolver uses the same protection.
+* **Static inspection:** removed unsandboxed Chromium from production, runs
+  non-root, limits redirects and response bytes, and never executes page scripts
+  or loads subresources. JS-only pages may be uninspectable.
+* **Cost control:** at most **200 Tier-2 attempts across all users and instances
+  per rolling 24-hour window**, reserved atomically in a private Cloud Storage
+  object before fetch/LLM work. No automatic retry of a capped Groq dispatch;
+  exhausted quota or unavailable quota state yields `can't assess`. Tier 1
+  remains online independently. Provider spend limits are a separate backstop.
+* **Model and secrets:** SHA256-verified assets baked into the serving image;
+  `GROQ_API_KEY` is loaded from Secret Manager, not embedded in the image.
+* **Public API safeguards:** bounded request bodies and concurrent inference,
+  rejected disallowed browser origins, and bounded explanation size. Logs
+  record decision metadata without browsed hostnames or raw matched page text.
+* **Privacy:** submitted URLs reach the backend; eligible page extracts are
+  sent to Groq for judgment. Do not submit sensitive or private URLs. Cloud
+  infrastructure may retain request metadata. The public extension API is
+  not user-authenticated; CORS alone is not an abuse-prevention boundary.
+
+For a Tier-1-only deployment use `deploy/deploy_cloudrun.sh`. To opt into
+capped Tier 2 use `deploy/enable_capped_tier2.sh`, with existing production
+resources. It builds the hardened fetcher with its isolated identity. Check `/health` before routing traffic.
+Do not reset the quota object or deploy uncapped live Tier 2 publicly.
 
 ## Evaluation
 

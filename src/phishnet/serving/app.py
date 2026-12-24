@@ -22,7 +22,6 @@ import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,6 +29,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from phishnet.serving import shortener
 from phishnet.serving.cascade import Decision, Tier2Outcome, decide
+from phishnet.serving.request_guard import RequestGuard
 from phishnet.serving.shortener import Resolution
 from phishnet.serving.tier1 import Tier1Servable
 from phishnet.serving.tier2 import provider_from_env
@@ -58,7 +58,7 @@ class PredictRequest(BaseModel):
 
 class ExplainRequest(BaseModel):
     url: HttpUrl
-    top_k: int = Field(default=10, ge=1)
+    top_k: int = Field(default=10, ge=1, le=79)
 
 
 def predict_one(
@@ -141,14 +141,8 @@ def predict_one(
 
 
 def _log_decision(payload: dict[str, Any]) -> None:
-    """One structured JSON line per decision (observability; no payloads).
-
-    ``trigger_match`` breaks a failure down to the exact token/status that
-    produced it, so an over-indexing marker (e.g. a WAF token firing on benign
-    traffic) shows up in the logs instead of accumulating silently.
-    """
+    """Log aggregate decision fields, not URLs, hosts or raw matched text."""
     tier2 = payload.get("tier2") or {}
-    host = urlsplit(str(payload.get("scored_url") or payload.get("url", ""))).netloc
     logger.info(
         json.dumps(
             {
@@ -160,8 +154,6 @@ def _log_decision(payload: dict[str, Any]) -> None:
                 "tier2_kind": tier2.get("kind"),
                 "tier2_reason": tier2.get("reason"),
                 "trigger_type": tier2.get("trigger_type"),
-                "trigger_match": tier2.get("trigger_match"),
-                "host": host,
             },
             sort_keys=True,
         )
@@ -232,6 +224,7 @@ def create_app(
             origins.append(f"chrome-extension://{ext}")
     else:
         allow_origin_regex = r"chrome-extension://[a-z]{32}"
+    app.add_middleware(RequestGuard, origins=origins, origin_regex=allow_origin_regex)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
