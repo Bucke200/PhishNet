@@ -1,11 +1,13 @@
 # Production fetcher: static HTML only, no executable browser or JS.
-FROM python:3.10-slim
+FROM python:3.13-slim
 WORKDIR /app
 RUN pip install --no-cache-dir \
-    "fastapi==0.115.12" \
-    "uvicorn[standard]==0.24.0" \
-    "pydantic[email]==2.11.7" \
+    "fastapi==0.168.4" \
+    "uvicorn==0.58.0" \
+    "pydantic==2.11.7" \
     "beautifulsoup4==4.15.0" \
+    "soupsieve==4.1.6" \
+    "starlette==1.11.2" \
     && useradd --create-home --shell /usr/sbin/nologin fetcher
 COPY src ./src
 ENV PYTHONPATH="/app/src" \

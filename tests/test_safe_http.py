@@ -6,6 +6,7 @@ import http.client
 import io
 import socket
 import ssl
+import threading
 import time
 from unittest.mock import MagicMock
 
@@ -119,3 +120,49 @@ def test_body_limit() -> None:
     response = safe_http.PinnedResponse(raw, conn)
     with pytest.raises(safe_http.BodyLimit):
         response.read_limited(5, time.monotonic() + 1)
+
+
+def test_dns_deadline_does_not_wait_for_stuck_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow(target: safe_http.Target) -> str:
+        try:
+            release.wait(3)
+            return "8.8.8.8"
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(safe_http, "resolve_public", slow)
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            safe_http._resolve_before_deadline(
+                safe_http.parse_target("https://site.example/"), start + 0.05
+            )
+        assert time.monotonic() - start < 1
+    finally:
+        release.set()
+        assert finished.wait(1)
+
+
+def test_header_deadline_interrupts_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(safe_http, "resolve_public", lambda target: "8.8.8.8")
+    interrupted = threading.Event()
+    raw = MagicMock()
+    raw.shutdown.side_effect = lambda how: interrupted.set()
+    conn = MagicMock()
+
+    def slow_headers() -> None:
+        assert interrupted.wait(2)
+        raise http.client.RemoteDisconnected("interrupted")
+
+    conn.getresponse.side_effect = slow_headers
+    monkeypatch.setattr(socket, "socket", MagicMock(return_value=raw))
+    monkeypatch.setattr(http.client, "HTTPConnection", MagicMock(return_value=conn))
+    with pytest.raises(TimeoutError):
+        safe_http.get("http://site.example/", 0.1)
+    raw.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    raw.close.assert_called_once()

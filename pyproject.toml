@@ -5,7 +5,7 @@ description = "Phishing URL detection system with FastAPI backend and ML trainin
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Srinjay Panja" }]
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"
 # Runtime = all direct imports in phishnet.serving, predictors.py and the
 # ml_training scripts.
 # Versions pinned from verified environment (pip freeze on Python 3.13.2)
@@ -15,16 +15,16 @@ requires-python = ">=3.10"
 # phishnet.api MongoDB write path (/report). openpyxl excluded: never
 # imported by any project module (verified).
 dependencies = [
-    "fastapi==0.115.12",
-    "uvicorn[standard]==0.24.0",
+    "fastapi>=0.162.5",
+    "uvicorn[standard]>=0.54.0",
     "numpy==2.2.4",
     "scikit-learn==1.6.1",
     "lightgbm==4.6.0",
     "pandas==2.2.3",
     "tldextract==5.1.1",
     "python-Levenshtein==0.27.4",
-    "pydantic[email]==2.11.7",
-    "requests==2.32.3",
+    "pydantic==2.11.7",
+    "requests==2.34.2",
     "beautifulsoup4==4.15.0",
     "pyarrow>=25.0.1",
 ]

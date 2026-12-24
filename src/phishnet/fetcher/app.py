@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel, HttpUrl
 
 from phishnet import safe_http
+from phishnet.request_guard import RequestGuard
 from phishnet.snapshot.extract import canonical_extract
 
 UA = "PhishNet-phase6-fetcher/1.0 (+research; single fetch)"
@@ -65,6 +66,10 @@ AKAMAI_REFERENCE_RE = re.compile(
 AUTH_GATEWAY_HTML_MARKERS = ("/cdn-cgi/access/",)
 
 app = FastAPI(title="PhishNet fetcher (Phase 6)")
+# Defense in depth behind IAM; even trusted callers cannot exhaust this worker.
+app.add_middleware(
+    RequestGuard, origins=[], origin_regex=None, max_in_flight=4, paths=("/fetch",)
+)
 
 
 class FetchRequest(BaseModel):

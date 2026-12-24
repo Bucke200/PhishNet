@@ -345,6 +345,8 @@ publicly available, but Cloud Run and Groq usage are not guaranteed to be free.
   standard ports are permitted. DNS answers are vetted and connections pinned
   to validated addresses; redirects are checked individually. TLS hostname
   verification is retained. The shortener resolver uses the same protection.
+  DNS concurrency and wall-clock response deadlines prevent slow origins
+  from monopolizing workers.
 * **Static inspection:** removed unsandboxed Chromium from production, runs
   non-root, limits redirects and response bytes, and never executes page scripts
   or loads subresources. JS-only pages may be uninspectable.
@@ -356,8 +358,20 @@ publicly available, but Cloud Run and Groq usage are not guaranteed to be free.
 * **Model and secrets:** SHA256-verified assets baked into the serving image;
   `GROQ_API_KEY` is loaded from Secret Manager, not embedded in the image.
 * **Public API safeguards:** bounded request bodies and concurrent inference,
-  rejected disallowed browser origins, and bounded explanation size. Logs
+  rejected disallowed browser origins, and bounded explanation size.
+  Prediction and explanation share a per-process token bucket of 60 requests
+  per minute (burst 20); excess requests return 429 with Retry-After. This is
+  independent of the global 200-attempt Tier-2 quota. It resets on cold start
+  and does not cap Cloud Run request charges; with two instances the sustained
+  admitted rate can reach 120/min. The private fetcher also bounds concurrent
+  work. URL-bearing API responses are marked no-store. Logs
   record decision metadata without browsed hostnames or raw matched page text.
+* **Dependency hardening:** production images use Python 3.13 with patched
+  HTTP framework and client dependencies; CI exercises both Python 3.10
+  (research compatibility) and 3.13. The frozen LightGBM 4.6.0 model is
+  hash-verified and no model-upload endpoint is exposed. A reported LightGBM
+  crafted-model SHAP vulnerability has no released fix at audit time; monitor
+  upstream and revalidate before updating the model runtime.
 * **Privacy:** submitted URLs reach the backend; eligible page extracts are
   sent to Groq for judgment. Do not submit sensitive or private URLs. Cloud
   infrastructure may retain request metadata. The public extension API is
