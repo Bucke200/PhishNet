@@ -165,3 +165,40 @@ def test_unwritable_ledger_predict_stays_200(
     assert body["tier2"] is not None
     assert body["tier2"]["kind"] == "failure"
     assert body["disposition"] in ("alert", "can't assess")
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "kind"),
+    [
+        (400, "Organization spend limit reached", "skipped"),
+        (400, "invalid schema", "failure"),
+        (401, "invalid key", "skipped"),
+        (403, "account disabled", "skipped"),
+        (429, "rate limit", "skipped"),
+    ],
+)
+def test_capped_provider_operational_errors(
+    monkeypatch: pytest.MonkeyPatch, status: int, error: str, kind: str
+) -> None:
+    import time
+
+    import requests
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _FakeFetchResponse())
+
+    def fake(*a: object, **k: object) -> tuple[dict[str, object], Judgment]:
+        return {}, Judgment(
+            ok=False,
+            parsed=None,
+            fingerprint=None,
+            usage={},
+            latency_ms=1.0,
+            status=status,
+            error=error,
+        )
+
+    monkeypatch.setattr(tier2, "judge", fake)
+    provider = LiveTier2Provider("http://fetcher:8100/fetch", "test-key")
+    outcome = provider._judge("https://example.com/", time.time() + 30)
+    assert outcome is not None
+    assert outcome.kind == kind

@@ -72,7 +72,11 @@ case "$1 $2 $3" in
   "storage buckets describe") exit 1;;
   "run services describe")
     if [[ "$*" == *phishnet-fetcher* ]]; then
-      echo https://fetcher.run.app
+      if [[ "$*" == *latestReadyRevisionName* ]]; then
+        echo fetcher-v1
+      else
+        echo https://fetcher.run.app
+      fi
     elif [[ "$*" == *--format=json* ]]; then
       echo '{"status":{"traffic":[{"tag":"capped-check","revisionName":"capped-v1","url":"https://check.run.app"}]}}'
     else
@@ -113,10 +117,16 @@ fi
     assert calls.index("remove-iam-policy-binding") < calls.index("--ingress=all")
     assert "--invoker-iam-check" in calls
     assert "--service-account=phishnet-serving-capped@" in calls
+    assert "--service-account=phishnet-fetcher-isolated@" in calls
+    assert "backend/fetcher/Dockerfile" in calls
+    assert "projects get-iam-policy" in calls
+    assert "PHISHNET_FETCHER_RENDER=0" in calls
     assert "PHISHNET_TIER2_MODE=capped" in calls
     assert "PHISHNET_TIER2_MODE=live" not in calls
     assert calls.index("--no-traffic") < calls.index("curl --fail")
-    assert calls.index("curl --fail") < calls.index("update-traffic")
+    assert calls.index("curl --fail") < calls.index(
+        "services update-traffic phishnet-serving"
+    )
     assert "--to-revisions=capped-v1=100" in calls
     log.write_text("")
     result = subprocess.run(
@@ -127,5 +137,5 @@ fi
         text=True,
     )
     assert result.returncode != 0
-    assert "update-traffic" not in log.read_text()
+    assert "services update-traffic phishnet-serving" not in log.read_text()
     assert "run deploy phishnet-serving" not in log.read_text()

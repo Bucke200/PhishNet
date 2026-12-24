@@ -2,7 +2,7 @@
 # Explicit opt-in: deploy capped Tier 2, never an unbounded public live mode.
 # Existing project, serving/fetcher services, Artifact Registry and Groq secret
 # are required. No BigQuery, Firestore, VPC connector, or paid plan activation.
-# Creates one private regional quota bucket and one dedicated service identity.
+# Creates one private regional quota bucket and dedicated service identities.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -12,8 +12,11 @@ REPO="${REPO:-phishnet-repo}"
 BUCKET="${PHISHNET_TIER2_QUOTA_BUCKET:-${PROJECT_ID}-tier2-quota-v1}"
 SA_NAME="phishnet-serving-capped"
 SA="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+FETCHER_SA_NAME="phishnet-fetcher-isolated"
+FETCHER_SA="${FETCHER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 TAG="capped-$(date -u +%Y%m%d%H%M%S)"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/serving:${TAG}"
+FETCHER_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/fetcher:${TAG}"
 OBJ="gs://${BUCKET}/tier2-quota-v1.json"
 COMMON=(--project="${PROJECT_ID}" --region="${REGION}")
 test "${REGION}" = us-central1 || {
@@ -32,6 +35,8 @@ FETCHER_URL="$(gcloud run services describe phishnet-fetcher "${COMMON[@]}" \
 gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 docker build -f backend/Dockerfile -t "${IMAGE}" .
 docker push "${IMAGE}"
+docker build -f backend/fetcher/Dockerfile -t "${FETCHER_IMAGE}" .
+docker push "${FETCHER_IMAGE}"
 
 # Provision new state once. An existing bucket with a missing/corrupt state
 # is NOT initialized again: resetting it would allow over-quota calls.
@@ -55,8 +60,6 @@ gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
   --project="${PROJECT_ID}" --member="serviceAccount:${SA}" --role=roles/storage.objectUser
 gcloud secrets add-iam-policy-binding groq-api-key --project="${PROJECT_ID}" \
   --member="serviceAccount:${SA}" --role=roles/secretmanager.secretAccessor
-gcloud run services add-iam-policy-binding phishnet-fetcher "${COMMON[@]}" \
-  --member="serviceAccount:${SA}" --role=roles/run.invoker
 
 # Remove public principals BEFORE allowing service-to-service routing.
 # Cloud Run-to-Cloud Run internal ingress would require VPC routing.
@@ -71,13 +74,35 @@ for member in allUsers allAuthenticatedUsers; do
       --member="${member}" --role=roles/run.invoker
   fi
 done
-gcloud run services update phishnet-fetcher "${COMMON[@]}" \
-  --ingress=all --invoker-iam-check --min-instances=0 --cpu-throttling
+# Always deploy the hardened image and dedicated identity, not a legacy revision.
+if ! gcloud iam service-accounts describe "${FETCHER_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "${FETCHER_SA_NAME}" --project="${PROJECT_ID}" \
+    --display-name="PhishNet isolated fetcher identity"
+fi
+roles="$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+  --flatten='bindings[].members' \
+  --filter="bindings.members=serviceAccount:${FETCHER_SA}" --format='value(bindings.role)')"
+if [[ -n "${roles}" ]]; then
+  echo "Fetcher identity has project-wide roles; refusing to deploy." >&2
+  exit 1
+fi
+gcloud run deploy phishnet-fetcher "${COMMON[@]}" --image="${FETCHER_IMAGE}" \
+  --service-account="${FETCHER_SA}" --update-env-vars=PHISHNET_FETCHER_RENDER=0 \
+  --ingress=all --invoker-iam-check --min-instances=0 --max-instances=2 --cpu-throttling
+# Explicitly route to the ready revision even if the previous rollout was pinned.
+fetcher_revision="$(gcloud run services describe phishnet-fetcher "${COMMON[@]}" \
+  --format='value(status.latestReadyRevisionName)')"
+test -n "${fetcher_revision}"
+gcloud run services update-traffic phishnet-fetcher "${COMMON[@]}" \
+  --to-revisions="${fetcher_revision}=100"
 code="$(curl --max-time 15 -s -o /dev/null -w '%{http_code}' "${FETCHER_URL}/health")"
 if [[ "${code}" != 401 && "${code}" != 403 ]]; then
   echo "Unauthenticated fetcher was not rejected (HTTP ${code}); refusing to enable Tier 2." >&2
   exit 1
 fi
+
+gcloud run services add-iam-policy-binding phishnet-fetcher "${COMMON[@]}" \
+  --member="serviceAccount:${SA}" --role=roles/run.invoker
 
 # The existing serving service continues to carry all live traffic until the
 # capped revision passes health checks. Never publish an uncapped revision.

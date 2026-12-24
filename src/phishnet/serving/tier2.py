@@ -262,8 +262,23 @@ class LiveTier2Provider:
             # Spend guard tripped (cap exceeded or STOP sentinel): nothing was
             # sent. A failure outcome lets the cascade decide, not a 500.
             return Tier2Outcome("failure", f"budget:{type(exc).__name__}")
-        if deadline is not None and judgment.status == 429:
-            return Tier2Outcome("skipped", "quota_provider")
+        if deadline is not None:
+            if judgment.status == 429:
+                return Tier2Outcome("skipped", "quota_provider")
+            # Account/billing failures are operational, not page evidence.
+            if judgment.status in (401, 402, 403) or (
+                judgment.status == 400
+                and any(
+                    marker in judgment.error.casefold()
+                    for marker in (
+                        "spend limit",
+                        "spending limit",
+                        "budget limit",
+                        "billing",
+                    )
+                )
+            ):
+                return Tier2Outcome("skipped", "provider_account")
         if judgment.ok and judgment.parsed is not None:
             return Tier2Outcome(str(judgment.parsed.get("verdict", "suspicious")))
         return Tier2Outcome("failure", f"http={judgment.status}")

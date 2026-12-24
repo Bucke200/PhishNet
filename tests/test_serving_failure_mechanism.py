@@ -121,7 +121,7 @@ def test_structured_target_failure_passes_through(
     assert outcome.trigger_match == "403"
 
 
-def test_log_decision_emits_trigger_fields(
+def test_log_decision_emits_safe_trigger_fields(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import json
@@ -149,8 +149,8 @@ def test_log_decision_emits_trigger_fields(
     assert record["outcome"] == "alert"
     assert record["tier1_score"] == 0.742
     assert record["trigger_type"] == "html_token"
-    assert record["trigger_match"] == "__cf_chl"
-    assert record["host"] == "example-app.pages.dev"
+    assert "trigger_match" not in record
+    assert "host" not in record
 
 
 def test_rpc_timeout_maps_to_fetcher_timeout(
