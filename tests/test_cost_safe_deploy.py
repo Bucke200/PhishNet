@@ -7,13 +7,13 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    os.name != 'posix', reason='POSIX Bash deployment mocks; run on Linux CI'
+    os.name != "posix", reason="POSIX Bash deployment mocks; run on Linux CI"
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_public_deployment_defaults_to_tier1(tmp_path):
+def test_public_deployment_defaults_to_tier1(tmp_path: Path) -> None:
     log = tmp_path / "calls"
     gcloud = tmp_path / "gcloud"
     gcloud.write_text(
@@ -62,7 +62,7 @@ def test_public_deployment_defaults_to_tier1(tmp_path):
     assert log.read_text() == before
 
 
-def test_capped_deploy_checks_auth_and_health_before_traffic(tmp_path):
+def test_capped_deploy_checks_auth_and_health_before_traffic(tmp_path: Path) -> None:
     log = tmp_path / "calls"
     gcloud = tmp_path / "gcloud"
     gcloud.write_text(
