@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    os.name != 'posix', reason='POSIX Bash deployment mocks; run on Linux CI'
+    os.name != "posix", reason="POSIX Bash deployment mocks; run on Linux CI"
 )
 
 ROOT = Path(__file__).resolve().parents[1]
