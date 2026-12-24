@@ -7,6 +7,7 @@ set -euo pipefail
 
 SERVING_URL="${SERVING_URL:?set SERVING_URL to the phishnet-serving Cloud Run URL}"
 BASE="${SERVING_URL%/}"
+export EXPECTED_TIER2_MODE="${EXPECTED_TIER2_MODE:-disabled}"
 
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 
@@ -14,12 +15,12 @@ echo "==> GET ${BASE}/health"
 HEALTH="$(curl -fsS "${BASE}/health")" || fail "health unreachable"
 echo "${HEALTH}"
 echo "${HEALTH}" | python3 -c "
-import json,sys
+import json,os,sys
 b=json.load(sys.stdin)
 assert b['status']=='ok', b
 assert len(b['model_hash'])==64 and len(b['columns_hash'])==64, b
 assert b['n_columns']==79, b
-assert b['tier2_mode']=='live', b
+assert b['tier2_mode']==os.environ['EXPECTED_TIER2_MODE'], b
 assert b['tier2_failure_policy']=='mechanism', b
 print('health ok:', b['model_hash'][:12], b['thresholds_source'])
 " || fail "health contract"

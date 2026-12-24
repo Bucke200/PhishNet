@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 from phishnet.features.extraction import canonicalize_scheme
-from phishnet.llm.client import Judgment, judge
+from phishnet.llm.client import DispatchExpired, Judgment, judge
 from phishnet.serving.cascade import Tier2Outcome
+from phishnet.serving.daily_quota import GCSQuota, cloudrun_id_token
 from phishnet.snapshot.extract import to_model_text
 
 MANIFEST = Path("reports/adversarial-manifest-p5.json")
@@ -143,19 +144,53 @@ class LiveTier2Provider:
         api_key: str,
         prompt_version: str = "p6-v1",
         rpc_timeout: float = RPC_TIMEOUT_S,
+        quota: GCSQuota | None = None,
+        fetcher_audience: str | None = None,
     ):
         self.fetcher_url = fetcher_url
         self.api_key = api_key
         self.prompt_version = prompt_version
         self.rpc_timeout = rpc_timeout
+        self.quota = quota
+        self.fetcher_audience = fetcher_audience
+        if quota is not None:
+            self.mode = "capped"
+            self.daily_limit = quota.daily_limit
+            self.minute_limit = quota.minute_limit
+        # Serialize the local spend ledger and keep the public capped path
+        # from queuing up costly overlapping fetches on a single instance.
+        import threading
+
+        self._capped_lock = threading.Lock()
 
     def judge(self, url: str) -> Tier2Outcome | None:
+        if self.quota is None:
+            return self._judge(url, None)
+        if not self._capped_lock.acquire(blocking=False):
+            return Tier2Outcome("skipped", "quota_busy")
+        try:
+            deadline, reason = self.quota.acquire()
+            if deadline is None:
+                return Tier2Outcome("skipped", reason)
+            return self._judge(url, deadline)
+        finally:
+            self._capped_lock.release()
+
+    def _judge(self, url: str, deadline: float | None) -> Tier2Outcome | None:
         import requests
 
         page_host = urllib.parse.urlsplit(url).netloc.split(":")[0].lower()
         try:
+            headers = {}
+            if self.fetcher_audience is not None:
+                token = cloudrun_id_token(self.fetcher_audience)
+                headers = {"Authorization": f"Bearer {token}"}
             response = requests.post(
-                self.fetcher_url, json={"url": url}, timeout=self.rpc_timeout
+                self.fetcher_url,
+                json={"url": url},
+                timeout=self.rpc_timeout,
+                headers=headers,
+                allow_redirects=False,
             )
         except requests.exceptions.Timeout:
             return Tier2Outcome(
@@ -164,7 +199,7 @@ class LiveTier2Provider:
                 trigger_type="internal",
                 trigger_match="rpc_timeout",
             )
-        except requests.exceptions.RequestException:
+        except (requests.exceptions.RequestException, ValueError):
             return Tier2Outcome(
                 "failure",
                 "fetcher_error",
@@ -204,16 +239,32 @@ class LiveTier2Provider:
         if detect_serving(extract)["hit"]:
             return Tier2Outcome("phishing", "detector")
         try:
-            judgment = _judge_with_retry(
-                self.api_key,
-                page_host,
-                to_model_text(extract),
-                self.prompt_version,
-            )
+            model_text = to_model_text(extract)
+            if deadline is not None:
+                if time.time() >= deadline:
+                    return Tier2Outcome("skipped", "quota_lease_expired")
+                # One reservation allows exactly one dispatch. No retry,
+                # including ambiguous transport errors or provider 5xx.
+                _, judgment = judge(
+                    self.api_key,
+                    page_host,
+                    model_text,
+                    prompt_version=self.prompt_version,
+                    timeout=12,
+                    dispatch_deadline=deadline,
+                )
+            else:
+                judgment = _judge_with_retry(
+                    self.api_key, page_host, model_text, self.prompt_version
+                )
+        except DispatchExpired:
+            return Tier2Outcome("skipped", "quota_lease_expired")
         except BudgetError as exc:
             # Spend guard tripped (cap exceeded or STOP sentinel): nothing was
             # sent. A failure outcome lets the cascade decide, not a 500.
             return Tier2Outcome("failure", f"budget:{type(exc).__name__}")
+        if deadline is not None and judgment.status == 429:
+            return Tier2Outcome("skipped", "quota_provider")
         if judgment.ok and judgment.parsed is not None:
             return Tier2Outcome(str(judgment.parsed.get("verdict", "suspicious")))
         return Tier2Outcome("failure", f"http={judgment.status}")
@@ -231,7 +282,9 @@ def provider_from_env() -> SealedTier2Provider | LiveTier2Provider | None:
     mode = os.getenv("PHISHNET_TIER2_MODE", "sealed").lower()
     if mode == "disabled":
         return None
-    if mode == "live":
+    if mode == "live" and os.getenv("K_SERVICE"):
+        raise RuntimeError("Cloud Run live Tier 2 requires capped mode")
+    if mode in ("live", "capped"):
         key = os.getenv("GROQ_API_KEY", "")
         fetcher = os.getenv("PHISHNET_FETCHER_URL", "")
         missing = [
@@ -247,6 +300,29 @@ def provider_from_env() -> SealedTier2Provider | LiveTier2Provider | None:
                 "PHISHNET_TIER2_MODE=live requires "
                 + ", ".join(missing)
                 + " (refusing to start with a silently disabled LLM layer)"
+            )
+        if mode == "capped":
+            url = urllib.parse.urlsplit(fetcher)
+            if (
+                url.scheme != "https"
+                or not url.hostname
+                or not url.hostname.endswith(".run.app")
+                or url.netloc != url.hostname
+                or url.path != "/fetch"
+                or url.query
+                or url.fragment
+            ):
+                raise RuntimeError(
+                    "capped Tier 2 requires the IAM Cloud Run fetcher URL"
+                )
+            bucket = os.getenv("PHISHNET_TIER2_QUOTA_BUCKET", "")
+            if not bucket:
+                raise RuntimeError("capped Tier 2 requires PHISHNET_TIER2_QUOTA_BUCKET")
+            return LiveTier2Provider(
+                fetcher,
+                key,
+                quota=GCSQuota(bucket),
+                fetcher_audience=f"https://{url.hostname}",
             )
         return LiveTier2Provider(fetcher, key)
     try:

@@ -252,6 +252,10 @@ def create_app(
             "thresholds": tier1.thresholds,
             "thresholds_source": tier1.thresholds_source,
             "tier2_mode": request.app.state.tier2_mode,
+            "tier2_daily_limit": getattr(request.app.state.tier2, "daily_limit", None),
+            "tier2_minute_limit": getattr(
+                request.app.state.tier2, "minute_limit", None
+            ),
             "tier2_floor": request.app.state.tier2_floor,
             "tier2_failure_floor": request.app.state.tier2_failure_floor,
             "tier2_failure_policy": request.app.state.tier2_failure_policy,

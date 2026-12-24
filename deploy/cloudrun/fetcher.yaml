@@ -1,10 +1,11 @@
 # PhishNet Tier-2 fetcher — Cloud Run Service (deployment-plan §5).
-# Declarative source of truth; applied by deploy/deploy_cloudrun.sh via
-# `gcloud run services replace`. Image is rewritten by the deploy script
-# to <region>-docker.pkg.dev/<project>/phishnet-repo/fetcher:<tag>.
+# Optional fetcher for controlled deployments; not deployed by default.
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
+  annotations:
+    run.googleapis.com/ingress: internal
+    run.googleapis.com/invoker-iam-disabled: "false"
   name: phishnet-fetcher
   labels:
     app: phishnet

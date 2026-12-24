@@ -65,12 +65,18 @@ class Judgment:
     retry_after: float = 0.0
 
 
+class DispatchExpired(RuntimeError):
+    """A serving quota lease expired before the outbound request."""
+
+
 def judge(
     api_key: str,
     page_host: str,
     extract_text: str,
     prompt_version: str = "p4-v1",
     timeout: int = 120,
+    *,
+    dispatch_deadline: float | None = None,
 ) -> tuple[dict, Judgment]:
     """One governed call. Returns (sealed_request, judgment).
 
@@ -92,12 +98,15 @@ def judge(
     }
     reservation = budget.reserve(f"{system_text}\n{user_text}")
     t0 = time.time()
+    if dispatch_deadline is not None and t0 >= dispatch_deadline:
+        raise DispatchExpired("quota lease expired")
     try:
         resp = requests.post(
             ENDPOINT,
             headers={"Authorization": f"Bearer {api_key}"},
             json=request_body,
             timeout=timeout,
+            allow_redirects=False,
         )
         latency_ms = (time.time() - t0) * 1000.0
         status = resp.status_code

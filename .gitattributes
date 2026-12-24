@@ -15,3 +15,6 @@ data/**/*.jsonl text eol=crlf
 data/**/*.json text eol=crlf
 reports/*.json text eol=crlf
 reports/*.md text eol=crlf
+
+# Deployment scripts run in Bash on Linux and Windows checkouts.
+deploy/*.sh text eol=lf

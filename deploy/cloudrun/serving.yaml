@@ -1,9 +1,5 @@
 # PhishNet Tier-1 serving — Cloud Run Service (deployment-plan §4).
-# Declarative source of truth; applied by deploy/deploy_cloudrun.sh via
-# `gcloud run services replace`. Image is rewritten by the deploy script
-# to <region>-docker.pkg.dev/<project>/phishnet-repo/serving:<tag>.
-# GROQ_API_KEY is injected from Secret Manager (see deploy script), never
-# baked into the image or committed.
+# Tier-1-only deployment template. No live provider or Groq secret required.
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
@@ -31,17 +27,9 @@ spec:
               cpu: "1"
           env:
             - name: PHISHNET_TIER2_MODE
-              value: live
+              value: disabled
             - name: PHISHNET_TIER2_FAILURE_POLICY
               value: mechanism
-            - name: PHISHNET_FETCHER_URL
-              # Rewritten by the deploy script to the live fetcher /fetch URL.
-              value: https://phishnet-fetcher-HASH-uc.a.run.app/fetch
-            - name: GROQ_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: groq-api-key
-                  key: latest
             - name: PHISHNET_EXTENSION_ID
               # "*" = any Chromium extension ID (Web Store launch);
               # or pin comma-separated IDs (docs/chrome-extension-id-cors.md).

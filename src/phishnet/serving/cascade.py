@@ -154,6 +154,9 @@ def decide(
     # In band: Tier-2 decides.
     if outcome is None:
         return Decision(CANT_ASSESS, None, no_verdict_reason, in_band=True)
+    if outcome.kind == "skipped":
+        # An operational quota denial is not evidence of phishing or safety.
+        return Decision(CANT_ASSESS, None, f"tier2_skipped:{outcome.reason}", True)
     if outcome.kind == PHISHING:
         return Decision(ALERT, alert_anchor(t_alert), "tier2_phishing", in_band=True)
     if outcome.kind in (BENIGN, SUSPICIOUS):
