@@ -94,11 +94,13 @@ entries=json.load(sys.stdin)["status"]["traffic"]
 target=next(t for t in entries if t.get("tag")=="capped-check")
 print(target["revisionName"],target["url"])
 ')
+# Native Windows Python emits CRLF when invoked by Git Bash.
+check_url="${check_url%$'\r'}"
 curl --fail --max-time 30 -sS "${check_url}/health" | python3 -c '
 import json,sys
 h=json.load(sys.stdin)
 assert h["status"]=="ok" and h["tier2_mode"]=="capped",h
-assert h["tier2_daily_limit"]==100 and h["tier2_minute_limit"]==10,h
+assert h["tier2_daily_limit"]==200 and h["tier2_minute_limit"] is None,h
 print("Capped revision health verified; zero paid requests sent.")
 '
 gcloud run services update-traffic phishnet-serving "${COMMON[@]}" \

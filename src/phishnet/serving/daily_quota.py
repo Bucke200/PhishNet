@@ -6,7 +6,7 @@ across revisions and instances. Reserve before fetching, never refund, and
 never retry a Groq request. Missing/corrupt state or an ambiguous write
 denies the call. No URL, prompt, key or user data is stored.
 
-The rolling windows include the maximum delay between reservation and
+The rolling window includes the maximum delay between reservation and
 dispatch, so a reservation cannot be used after its short lease expires.
 """
 
@@ -21,11 +21,9 @@ from urllib.parse import quote
 
 import requests
 
-DAILY_LIMIT = 100
-MINUTE_LIMIT = 10
+DAILY_LIMIT = 200
 LEASE_SECONDS = 30
 DAY_WINDOW = 86400 + LEASE_SECONDS
-MINUTE_WINDOW = 60 + LEASE_SECONDS
 OBJECT_NAME = "tier2-quota-v1.json"
 METADATA_KEY = "phishnet-attempts"
 _METADATA = (
@@ -53,7 +51,6 @@ class GCSQuota:
     """Return (permit expiration, reason); expiration is None on denial."""
 
     daily_limit = DAILY_LIMIT
-    minute_limit = MINUTE_LIMIT
 
     def __init__(self, bucket: str, *, clock: Callable[[], float] = time.time) -> None:
         if not bucket or "/" in bucket:
@@ -122,14 +119,9 @@ class GCSQuota:
                     ):
                         raise ValueError("invalid quota state")
                     active = sorted(t for t in stamps if t > now - DAY_WINDOW)
-                    recent = [t for t in active if t > now - MINUTE_WINDOW]
                     if len(active) >= DAILY_LIMIT:
                         return self._deny(
                             "quota_daily", active[-DAILY_LIMIT] + DAY_WINDOW
-                        )
-                    if len(recent) >= MINUTE_LIMIT:
-                        return self._deny(
-                            "quota_minute", recent[-MINUTE_LIMIT] + MINUTE_WINDOW
                         )
                     updated = requests.patch(
                         self._url,

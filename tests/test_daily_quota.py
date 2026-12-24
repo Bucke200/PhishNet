@@ -80,15 +80,15 @@ class FakeGCS:
             return Response(200, {})
 
 
-def test_100_cap_shared_and_restart_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_200_cap_shared_and_restart_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     store = FakeGCS(monkeypatch)
     a, b = store.quota(), store.quota()
-    for i in range(100):
-        # Space requests to stay below the separate minute cap.
-        store.now += 10.0
+    for i in range(200):
+        # All 200 requests share one rolling daily counter, even in a burst.
+        store.now += 0.01
         assert (a if i % 2 else b).acquire()[0] is not None
     assert store.quota().acquire() == (None, "quota_daily")
-    assert store.writes == 100
+    assert store.writes == 200
     store.now += DAY_WINDOW + 1
     assert store.quota().acquire()[0] is not None
 
@@ -97,29 +97,31 @@ def test_concurrent_instances_respect_last_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = FakeGCS(monkeypatch)
-    store.stamps = [store.now - 1000.0] * 99
+    store.stamps = [store.now - 1000.0] * 199
     workers = [store.quota() for _ in range(20)]
     with ThreadPoolExecutor(max_workers=20) as pool:
         outcomes = list(pool.map(lambda q: q.acquire(), workers))
     assert sum(p is not None for p, _ in outcomes) == 1
-    assert len(store.stamps) == 100
+    assert len(store.stamps) == 200
 
 
-def test_minute_cap_shared(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_existing_100_reservations_survive_limit_increase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store = FakeGCS(monkeypatch)
-    for _ in range(10):
+    store.stamps = [store.now - 1000.0] * 100
+    for _ in range(100):
         assert store.quota().acquire()[0] is not None
-    assert store.quota().acquire() == (None, "quota_minute")
-    store.now += 91
-    assert store.quota().acquire()[0] is not None
+    assert store.quota().acquire() == (None, "quota_daily")
+    assert len(store.stamps) == 200
 
 
 def test_conflict_rereads_without_overwriting(monkeypatch: pytest.MonkeyPatch) -> None:
     store = FakeGCS(monkeypatch)
-    store.stamps = [store.now - 1000.0] * 99
+    store.stamps = [store.now - 1000.0] * 199
     store.conflict_once = True
     assert store.quota().acquire() == (None, "quota_daily")
-    assert len(store.stamps) == 100
+    assert len(store.stamps) == 200
     assert store.writes == 0
 
 
@@ -135,8 +137,7 @@ def test_ambiguous_write_and_missing_permission_fail_closed(
 
 
 class FixedQuota:
-    daily_limit = 100
-    minute_limit = 10
+    daily_limit = 200
 
     def __init__(self, deadline: float | None, reason: str = "") -> None:
         self.deadline = deadline
@@ -252,8 +253,8 @@ def test_capped_predict_and_health_entrypoint(monkeypatch: pytest.MonkeyPatch) -
     with TestClient(app) as client:
         health = client.get("/health").json()
         assert health["tier2_mode"] == "capped"
-        assert health["tier2_daily_limit"] == 100
-        assert health["tier2_minute_limit"] == 10
+        assert health["tier2_daily_limit"] == 200
+        assert health["tier2_minute_limit"] is None
         result = client.post("/predict", json={"url": "https://example.test/"})
     assert result.status_code == 200
     assert result.json()["disposition"] == "can't assess"

@@ -156,7 +156,6 @@ class LiveTier2Provider:
         if quota is not None:
             self.mode = "capped"
             self.daily_limit = quota.daily_limit
-            self.minute_limit = quota.minute_limit
         # Serialize the local spend ledger and keep the public capped path
         # from queuing up costly overlapping fetches on a single instance.
         import threading

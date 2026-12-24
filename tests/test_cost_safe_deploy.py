@@ -94,7 +94,7 @@ if [[ "$*" == *fetcher.run.app* ]]; then
   echo "${FETCHER_CODE:-403}"
 else
   printf '%s' '{"status":"ok","tier2_mode":"capped",'
-  printf '%s\\n' '"tier2_daily_limit":100,"tier2_minute_limit":10}'
+  printf '%s\\n' '"tier2_daily_limit":200,"tier2_minute_limit":null}'
 fi
 """
     )
