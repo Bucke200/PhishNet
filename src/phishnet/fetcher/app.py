@@ -1,59 +1,29 @@
-"""Tier-2 page fetcher, a separate image from the Tier-1 server.
-
-Serving decision 2 keeps Playwright out of the Tier-1 image so the latency
-number is not measured beside a browser. This service fetches one URL and
-returns the frozen canonical extract (raw HTML is never returned). It renders
-with Playwright when available and falls back to a plain HTTP fetch; the
-extract is the same pure function either way, so the model sees the same
-shape.
-
-**Structured outcome contract (2026-09-22).** The endpoint always answers HTTP
-200 with a discriminated body, so a target-side failure is never confused with
-a fetcher-side RPC failure:
-
-  * success: ``{"ok": true, "url", "final_url", "extract"}``
-  * target failure: ``{"ok": false, "url", "stage": "origin_fetch",
-    "error": <mechanism>, "status_code": <int|null>, "detail": <str>}``
-
-``error`` is one of ``http_403``, ``http_404``, ``http_5xx``, ``blocked``
-(WAF/bot-wall/challenge interstitial), ``dns``, ``refused``, ``tls``,
-``origin_timeout``, ``other``. The mechanism is what the serving failure
-policy keys on, so it must survive the RPC boundary instead of collapsing to
-the caller's own exception class.
-
-Live mode is opt-in: `LiveTier2Provider` posts here only when
-`PHISHNET_FETCHER_URL` (and a key) are set.
-"""
+"""Tier-2 static HTML fetcher for public, vetted destinations only."""
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
+import socket
+import ssl
+import time
 from dataclasses import dataclass, field
+from urllib.parse import urljoin
 
-import requests
 from fastapi import FastAPI
 from pydantic import BaseModel, HttpUrl
 
+from phishnet import safe_http
 from phishnet.snapshot.extract import canonical_extract
 
 UA = "PhishNet-phase6-fetcher/1.0 (+research; single fetch)"
 # Origin fetch budget: an origin that has not answered in this long is dead,
 # tarpitting, or down (distinct from the provider->fetcher RPC timeout).
 TIMEOUT_S = float(os.getenv("PHISHNET_FETCH_TIMEOUT", "8"))
-RENDER = os.getenv("PHISHNET_FETCHER_RENDER", "1") == "1"
-
-# Memory-constrained Chromium flags for Cloud Run (deployment-plan §5.2).
-# Baseline RSS ~1.2 GB -> ~350-500 MB per worker, preventing OOM kills at
-# 1.5 GiB. Single source of truth: every Playwright launch must use this.
-CHROMIUM_ARGS: tuple[str, ...] = (
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
-    "--disable-dev-shm-usage",
-    "--disable-gpu",
-    "--no-zygote",
-    "--single-process",
-)
+RENDER = False
+MAX_REDIRECTS = 5
+MAX_HTML_BYTES = 512 * 1024
 
 # WAF / bot-wall interstitials: Cloudflare, Akamai, DataDome and
 # PerimeterX/HUMAN return HTTP 200 with a JS challenge, so the status check
@@ -225,107 +195,80 @@ def _status_error(status: int) -> FetchResult | None:
     return None
 
 
-def _fetch_with_playwright(url: str, timeout: float) -> FetchResult | None:
-    """Render with Playwright, or None to fall back to plain HTTP."""
-    try:
-        from playwright.sync_api import Error as PWError
-        from playwright.sync_api import TimeoutError as PWTimeout
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return None
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=list(CHROMIUM_ARGS))
-            try:
-                page = browser.new_page()
-                response = page.goto(
-                    url, wait_until="domcontentloaded", timeout=timeout * 1000
-                )
-                status = response.status if response is not None else None
-                headers = dict(response.headers) if response is not None else {}
-                final_url = page.url
-                html = page.content()
-            finally:
-                browser.close()
-    except PWTimeout:
-        return FetchResult(
-            False, error="origin_timeout", detail="playwright navigation timeout"
-        )
-    except PWError as exc:
-        code = classify_playwright_error(str(exc))
-        if code is None:
-            return None
-        return FetchResult(False, error=code, detail=str(exc)[:200])
-    except Exception as exc:  # noqa: BLE001 - never leak a 500
-        return FetchResult(
-            False, error="other", detail=f"{type(exc).__name__}: {exc}"[:200]
-        )
-    status_failure = _status_error(status) if status is not None else None
-    if status_failure is not None:
-        return FetchResult(
-            False,
-            final_url=final_url,
-            error=status_failure.error,
-            status_code=status_failure.status_code,
-            detail=status_failure.detail,
-            headers=headers,
-        )
-    return FetchResult(
-        True, final_url=final_url, html=html, status_code=status, headers=headers
-    )
-
-
-def _fetch_with_requests(url: str, timeout: float) -> FetchResult:
-    try:
-        response = requests.get(
-            url, timeout=timeout, headers={"User-Agent": UA}, allow_redirects=True
-        )
-    except requests.exceptions.ConnectTimeout:
-        return FetchResult(False, error="origin_timeout", detail="connect timeout")
-    except requests.exceptions.ReadTimeout:
-        return FetchResult(False, error="origin_timeout", detail="read timeout")
-    except requests.exceptions.SSLError as exc:
-        return FetchResult(False, error="tls", detail=str(exc)[:200])
-    except requests.exceptions.ConnectionError as exc:
-        return FetchResult(
-            False, error=classify_connection_error(str(exc)), detail=str(exc)[:200]
-        )
-    except requests.exceptions.RequestException as exc:
-        return FetchResult(
-            False, error="other", detail=f"{type(exc).__name__}: {exc}"[:200]
-        )
-    status_failure = _status_error(response.status_code)
-    headers = {k.lower(): v for k, v in response.headers.items()}
-    if status_failure is not None:
-        return FetchResult(
-            False,
-            final_url=str(response.url),
-            error=status_failure.error,
-            status_code=status_failure.status_code,
-            detail=status_failure.detail,
-            headers=headers,
-        )
-    return FetchResult(
-        True,
-        final_url=str(response.url),
-        html=response.text,
-        status_code=response.status_code,
-        headers=headers,
-    )
-
-
 def fetch_page(url: str, timeout: float = TIMEOUT_S) -> FetchResult:
-    """Fetch one URL; Playwright when available, else plain HTTP."""
-    if RENDER:
-        result = _fetch_with_playwright(url, timeout)
-        if result is not None:
-            return result
-    return _fetch_with_requests(url, timeout)
+    """Fetch only static HTML from vetted public destinations, hop by hop."""
+    deadline = time.monotonic() + timeout
+    current = url
+    seen: set[str] = set()
+    for _ in range(MAX_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return FetchResult(False, error="origin_timeout")
+        if current in seen:
+            return FetchResult(False, error="unsafe_target", detail="redirect loop")
+        seen.add(current)
+        try:
+            response = safe_http.get(current, remaining, user_agent=UA)
+            try:
+                status = response.status_code
+                headers = response.headers
+                if status in (301, 302, 303, 307, 308):
+                    location = headers.get("location")
+                    if not location:
+                        return FetchResult(False, error="other", status_code=status)
+                    current = urljoin(current, location)
+                    continue
+                failure = _status_error(status)
+                if failure is not None:
+                    return FetchResult(
+                        False,
+                        final_url=current,
+                        error=failure.error,
+                        status_code=status,
+                        detail=failure.detail,
+                        headers=headers,
+                    )
+                if not 200 <= status < 300:
+                    return FetchResult(False, error="other", status_code=status)
+                content_type = headers.get("content-type", "").lower()
+                if content_type and not (
+                    content_type.startswith("text/html")
+                    or content_type.startswith("application/xhtml+xml")
+                ):
+                    return FetchResult(False, error="uninspectable", detail="non-HTML")
+                html = response.read_limited(MAX_HTML_BYTES, deadline).decode(
+                    "utf-8", errors="replace"
+                )
+                return FetchResult(
+                    True, current, html, status_code=status, headers=headers
+                )
+            finally:
+                response.close()
+        except safe_http.UnsafeTarget:
+            return FetchResult(
+                False, error="unsafe_target", detail="destination denied"
+            )
+        except safe_http.BodyLimit:
+            return FetchResult(False, error="uninspectable", detail="response limit")
+        except socket.gaierror:
+            return FetchResult(False, error="dns")
+        except ssl.SSLError:
+            return FetchResult(False, error="tls")
+        except TimeoutError:
+            return FetchResult(False, error="origin_timeout")
+        except (OSError, http.client.HTTPException, ValueError):
+            return FetchResult(False, error="other")
+    return FetchResult(False, error="unsafe_target", detail="redirect limit")
 
 
 @app.get("/health")
 def health() -> dict[str, object]:
-    return {"status": "ok", "render": RENDER, "timeout_s": TIMEOUT_S}
+    return {
+        "status": "ok",
+        "render": RENDER,
+        "timeout_s": TIMEOUT_S,
+        "security_mode": "public_ipv4_pinned_static",
+    }
 
 
 @app.post("/fetch")
@@ -374,6 +317,17 @@ def fetch(body: FetchRequest) -> dict[str, object]:
             "trigger_type": hit.trigger_type,
             "trigger_match": hit.marker,
             "detail": f"block interstitial: {hit.marker}",
+        }
+    if not extract.get("visible_text") and not extract.get("forms"):
+        return {
+            "ok": False,
+            "url": url,
+            "stage": "origin_fetch",
+            "error": "uninspectable",
+            "status_code": result.status_code,
+            "trigger_type": "internal",
+            "trigger_match": "empty_static_extract",
+            "detail": "page has no inspectable static content",
         }
     return {
         "ok": True,

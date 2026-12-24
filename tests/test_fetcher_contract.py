@@ -143,3 +143,12 @@ def test_auth_gateway_maps_to_auth_gateway(monkeypatch: pytest.MonkeyPatch) -> N
     assert body["error"] == "auth_gateway"
     assert body["trigger_type"] == "auth_gateway"
     assert body["trigger_match"] == "/cdn-cgi/access/"
+
+
+def test_empty_static_page_is_not_assessed(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client(
+        monkeypatch, FetchResult(True, "https://x.example/", "<script>load()</script>")
+    )
+    response = client.post("/fetch", json={"url": "https://x.example/"})
+    assert response.json()["error"] == "uninspectable"
+    assert response.json()["ok"] is False

@@ -18,6 +18,7 @@ spec:
         autoscaling.knative.dev/maxScale: "2"
         run.googleapis.com/execution-environment: gen2
     spec:
+      serviceAccountName: phishnet-fetcher-isolated@PROJECT_ID.iam.gserviceaccount.com
       containerConcurrency: 10
       timeoutSeconds: 60
       containers:
@@ -32,7 +33,7 @@ spec:
             - name: PHISHNET_FETCH_TIMEOUT
               value: "8"
             - name: PHISHNET_FETCHER_RENDER
-              value: "1"
+              value: "0"
             - name: PYTHONUNBUFFERED
               value: "1"
           startupProbe:
