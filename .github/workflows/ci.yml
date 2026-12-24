@@ -54,3 +54,9 @@ jobs:
 
       - name: Type-check with mypy
         run: uv run mypy src tests ml_training
+
+      - name: Smoke-test slim fetcher image
+        if: matrix.python-version == '3.13'
+        run: |
+          docker build -f backend/fetcher/Dockerfile -t phishnet-fetcher:ci .
+          docker run --rm phishnet-fetcher:ci python -c "from phishnet.fetcher.app import app; assert app.title"

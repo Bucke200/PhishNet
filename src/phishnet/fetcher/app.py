@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel, HttpUrl
 
 from phishnet import safe_http
-from phishnet.serving.request_guard import RequestGuard
+from phishnet.request_guard import RequestGuard
 from phishnet.snapshot.extract import canonical_extract
 
 UA = "PhishNet-phase6-fetcher/1.0 (+research; single fetch)"
