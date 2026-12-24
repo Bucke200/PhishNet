@@ -16,6 +16,7 @@ drift.
 
 from __future__ import annotations
 
+import http.client
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from urllib.parse import urljoin
 
 import requests
 
+from phishnet import safe_http
 from phishnet.enrichment.key import host_of, registrable_domain
 from phishnet.features.extraction import SHORTENER_DOMAINS
 
@@ -86,7 +88,7 @@ def resolve(
     (dead link or interstitial), not a final destination: scoring the
     shortener URL itself is exactly the leak this avoids. Reads no body.
     """
-    http = session if session is not None else requests.Session()
+    client = session
     deadline = time.monotonic() + budget
     current = url
     seen: set[str] = set()
@@ -99,18 +101,33 @@ def resolve(
         if remaining <= 0:
             return Resolution(None, hop, UNRESOLVED)
         try:
-            response = http.get(
-                current,
-                allow_redirects=False,
-                stream=True,
-                timeout=min(remaining, budget),
+            response = (
+                safe_http.get(current, min(remaining, budget))
+                if client is None
+                else client.get(
+                    current,
+                    allow_redirects=False,
+                    stream=True,
+                    timeout=min(remaining, budget),
+                )
             )
-        except requests.RequestException:
+        except (
+            requests.RequestException,
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+        ):
             return Resolution(None, hop, UNRESOLVED)
         try:
-            location = response.headers.get("Location")
+            location = response.headers.get("Location") or response.headers.get(
+                "location"
+            )
             if response.status_code in _REDIRECT_STATUS and location:
                 nxt = urljoin(current, location)
+                try:
+                    safe_http.parse_target(nxt)
+                except safe_http.UnsafeTarget:
+                    return Resolution(None, hop, UNRESOLVED)
                 if not is_shortener(nxt):
                     return Resolution(nxt, hop + 1, "")
                 current = nxt
